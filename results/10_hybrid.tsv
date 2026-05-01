@@ -1,0 +1,11 @@
+rank	stream	day	frame_id	start_time	end_time	score	youtube
+1	bjorn	2		13:49:45	13:50:00	0.7000	
+2	werner	1		11:53:00	11:53:15	0.6657	https://youtu.be/8VGa9Rd7uRk?t=3180s
+3	florian	2		08:10:00	08:10:15	0.6564	
+4	werner	1		11:50:15	11:50:30	0.6075	https://youtu.be/8VGa9Rd7uRk?t=3015s
+5	werner	1		11:52:45	11:53:00	0.5993	https://youtu.be/8VGa9Rd7uRk?t=3165s
+6	florian	2		08:10:15	08:10:30	0.5666	
+7	florian	1		16:32:15	16:32:30	0.4161	https://youtu.be/eafg2I9Nzc8?t=1935s
+8	florian	1		16:30:45	16:31:00	0.3827	https://youtu.be/eafg2I9Nzc8?t=1845s
+9	luca	2		14:03:00	14:03:15	0.3433	https://youtu.be/eAPVkddksvI?t=180s
+10	werner	1		11:51:30	11:51:45	0.3248	https://youtu.be/8VGa9Rd7uRk?t=3090s

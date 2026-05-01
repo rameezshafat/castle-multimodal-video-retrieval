@@ -1,0 +1,55 @@
+# OS files
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.ipynb_checkpoints/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Editor settings
+.vscode/
+.idea/
+
+# LaTeX build artifacts
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+report.pdf
+
+# Large generated retrieval/index artifacts
+MOS_Output*/
+*.index
+*.npy
+*.npz
+*.pkl
+*.zip
+
+# Temporary image dumps created during PDF/layout debugging
+page-*.png
+white-*.png
+verify-*.png
+check-*.png
+finalcheck-*.png
+finalgap-*.png
+gapcheck-*.png
+movecheck-*.png
+nobal-*.png
+tightcheck-*.png
+flowcheck-*.png
+
+# Optional local scratch files
+*.tmp

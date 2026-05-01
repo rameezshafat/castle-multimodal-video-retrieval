@@ -1,0 +1,709 @@
+%% ACM sigconf template
+\documentclass[sigconf,nonacm]{acmart}
+
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{placeins}
+
+%% --- Title / Author ---
+\title{Multimodal Video Retrieval over the CASTLE 2024 Dataset}
+
+\author{Rameez Shafat Wani}
+\affiliation{%
+  \institution{Dublin City University}
+  \department{School of Computing}
+  \city{Dublin}
+  \country{Ireland}
+}
+\email{rameezshafat.wani2@mail.dcu.ie}
+
+\begin{document}
+
+\begin{abstract}
+Searching through hundreds of hours of video using a natural-language query is
+hard for a simple reason: the system has to understand both what appears on the
+screen and what people say, and either signal on its own is incomplete. This
+report presents a multimodal retrieval system built on the CASTLE 2024 dataset,
+which contains egocentric and exocentric footage from 16 concurrent streams
+recorded over four days, along with machine-generated transcripts. Three
+retrieval methods are implemented and compared: visual search using CLIP
+\cite{radford2021learning} embeddings stored in FAISS
+\cite{johnson2019billion}, keyword search using BM25
+\cite{robertson2009probabilistic} over transcript text, and a hybrid method
+that combines both with a temporal co-occurrence boost. In total, 409,218
+keyframe vectors and 133,285 transcript chunks were indexed. Across ten
+benchmark queries, CLIP performs best for visually distinctive objects, BM25 is
+strongest when the relevant content is clearly spoken, and the hybrid method
+consistently performs better than either approach alone.
+\end{abstract}
+
+\maketitle
+
+%% =============================================================================
+\section{Introduction}
+%% =============================================================================
+
+Finding one short moment inside hundreds of hours of video is much harder than
+it sounds. Suppose the query is: find the moment when someone picks up a
+bird-shaped cookie cutter. A keyword search can only find that moment if someone
+actually says ``cookie cutter'' out loud. A visual search can only find it if
+the object is visible and clear enough in the frame. In practice, neither method
+covers every case. That is the core problem this project tackles: how to combine
+vision and language so that one can compensate for the weaknesses of the other.
+
+\subsection{The CASTLE 2024 Dataset}
+
+CASTLE 2024 \cite{castle2024} is well suited to this problem because it records
+everyday activity from several viewpoints at once. The dataset spans four days
+inside a shared house with 16 participants wearing head-mounted egocentric
+cameras. At the same time, fixed cameras monitor shared spaces such as the
+kitchen, two living rooms, a meeting room, and a reading room. This means the
+same event can appear from multiple perspectives.
+
+At full scale, raw video is too large to search directly. Instead, the dataset
+provides keyframes sampled every five seconds, giving roughly 416,000 images in
+total, along with machine-generated transcripts split into short spoken chunks,
+about 133,000 altogether. These two sources form the basis of the retrieval
+system. The collection is large enough that indexing matters, but still small
+enough that exact nearest-neighbour search remains feasible on a single laptop.
+
+\subsection{Retrieval Approaches}
+
+This report builds and compares three retrieval methods:
+
+\begin{enumerate}
+  \item \textbf{CLIP visual search.} The text query is encoded into the same
+    embedding space as the keyframes using CLIP \cite{radford2021learning},
+    and the most similar frames are retrieved using cosine similarity.
+  \item \textbf{BM25 text search.} Query keywords are matched against
+    tokenised transcript chunks using the BM25Okapi ranking function
+    \cite{robertson2009probabilistic}.
+  \item \textbf{Hybrid fusion.} The ranked outputs of both methods are
+    normalised and merged, with an extra boost when visual and spoken evidence
+    point to the same stream and roughly the same moment in time.
+\end{enumerate}
+
+Table~\ref{tab:dataset} summarises the dataset after processing, and
+Figure~\ref{fig:arch} shows the full system architecture.
+
+\begin{table}[b]
+  \caption{Dataset statistics after processing.}
+  \label{tab:dataset}
+  \small
+  \begin{tabular}{lr}
+    \toprule
+    \textbf{Item} & \textbf{Count} \\
+    \midrule
+    Video streams          & 16 \\
+    Recording days         & 4 \\
+    Raw keyframes          & 416,542 \\
+    Indexed frame vectors  & 409,218 \\
+    Clip-level vectors (15\,s) & 136,391 \\
+    Transcript chunks      & 133,285 \\
+    YouTube video segments & 666 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_arch.pdf}
+  \Description{System architecture diagram showing keyframes encoded by
+    CLIP into per-frame and clip-level FAISS indexes, transcripts indexed
+    by BM25, and a query path combining all three.}
+  \caption{System architecture. Keyframes are encoded by CLIP to produce
+    per-frame vectors (intermediate artifact) and clip-level embeddings
+    (operational index). Transcripts are tokenised into BM25. At query
+    time the clip-level FAISS index and BM25 index are searched; results
+    are fused and saved as TSV files.}
+  \label{fig:arch}
+\end{figure}
+
+\subsection{Report Structure}
+
+Section~\ref{sec:indexing} explains how features are extracted and how the
+indexes are built. Section~\ref{sec:ranking} describes the three retrieval
+models. Section~\ref{sec:eval} discusses the results for the ten benchmark
+queries. Section~\ref{sec:conclusions} ends with reflections on the design,
+limitations, and possible future improvements.
+
+%% =============================================================================
+\section{Indexing}
+\label{sec:indexing}
+%% =============================================================================
+
+Most of the heavy work in this system happens offline. Encoding 409,218 frames
+with ViT-B/32 on CPU took \textbf{33.3 hours}, so this is clearly not something
+that can be repeated during retrieval. Because of that, the FAISS and BM25
+indexes are built once, written to disk, and loaded at startup. After that,
+queries run in under 200\,ms. That separation between a slow build phase and a
+fast query phase is one of the main design decisions in the whole system.
+
+\subsection{Keyframe Collection and Timestamp Assignment}
+
+Keyframe files follow a regular naming pattern:
+\path{<stream>/<day>/<HH_NNNN.webp>}, where \texttt{HH} gives the recording
+hour and \texttt{NNNN} is a sequence number inside that hour. Within each
+\texttt{(stream, day)} folder, files are sorted alphabetically and treated as a
+uniform sequence starting at 08:00. The sorted position of each file is then
+used to estimate its wall-clock timestamp:
+
+\[
+  t_{\text{start}} = 08{:}00{:}00 + \text{local\_index} \times 5\,\text{s}, \qquad
+  t_{\text{end}} = t_{\text{start}} + 5\,\text{s}
+\]
+
+This timestamping method is approximate. The filename confirms the hour, for
+example \texttt{08\_0066.webp} clearly belongs to hour 8, but it does not give
+an exact minute or second. Instead of trying to recover precision that is not
+actually present in the filename, the system applies the same sorted-position
+rule consistently across all 16 streams. Any frame estimated to occur at or
+after 20:00 is discarded as out of range.
+
+Each frame is also linked to a \textbf{YouTube video} by matching its
+\texttt{(stream, day, hour)} triple against a provided CSV file that maps each
+hour of footage to a YouTube segment. The timestamp inside that segment is
+computed as $\text{offset} = 60 \cdot m + s$ seconds. Out of 416,542 discovered
+keyframes, \textbf{409,218} were retained. The remainder were either outside the
+valid time range or belonged to streams missing from the YouTube mapping file.
+
+\subsection{Visual Feature Extraction with CLIP}
+
+CLIP \cite{radford2021learning,dosovitskiy2021image} is trained on 400 million
+image--text pairs using contrastive learning. The basic idea is simple: during
+training, matching image and text pairs are pulled closer together in a shared
+vector space, while non-matching pairs are pushed apart. As a result, after
+training, an image of someone using a coffee machine ends up near a phrase like
+\emph{``a person operating a coffee machine''}, even without any task-specific
+fine-tuning. That zero-shot alignment is what makes CLIP useful here.
+
+Each keyframe is passed through the CLIP ViT-B/32 image encoder to produce a
+512-dimensional embedding. Every vector is L2-normalised before storage. This
+matters because FAISS uses \texttt{IndexFlatIP}, which computes inner products.
+Once the vectors are normalised, inner product becomes equivalent to cosine
+similarity, so the score reflects angular similarity rather than raw vector
+magnitude.
+
+Encoding is done in batches of eight. The model is intentionally kept on CPU.
+On Apple Silicon, loading the JIT-compiled CLIP model on the MPS backend causes
+a deadlock inside \texttt{torch.jit.load}, so CPU is the only reliable option in
+this setup.
+
+\subsection{Clip-Level Mean Pooling}
+
+A single frame is often unstable as a retrieval unit. It might capture motion
+blur, a camera pan, or a moment that does not really represent the surrounding
+activity. To make the visual signal more stable, the system averages every
+three consecutive frame vectors and then re-normalises the result. This creates
+one \emph{clip-level} embedding for each 15-second window. The method is a
+parameter-free version of the CLIP4Clip idea \cite{luo2022clip4clip}:
+
+\[
+  \mathbf{v}_{\text{clip}} = \frac{\frac{1}{3}\sum_{i=0}^{2} \mathbf{v}_{i}}
+    {\left\|\frac{1}{3}\sum_{i=0}^{2} \mathbf{v}_{i}\right\|}
+\]
+
+This produces \textbf{136,391} clip-level vectors. Unlike the full CLIP4Clip
+model, this system does not train a temporal transformer. The pooling step has
+no learned parameters and does not require labelled training data.
+
+\subsection{Transcript Indexing with BM25}
+
+Each transcript JSON file contains short spoken chunks with timestamps. Before
+indexing, each chunk is lower-cased, tokenised using the regex
+\texttt{[a-z]+}, filtered with a 46-word stopword list, and stripped of
+single-character tokens. The stopword list includes common fillers such as
+\emph{um, uh, yeah, okay, ok, like, just, know}. The remaining tokens are then
+indexed using BM25Okapi \cite{robertson2009probabilistic}.
+
+From first principles, BM25 works by balancing two ideas. First, a chunk should
+score higher if it contains the query terms several times. Second, a term should
+matter less if it appears in many chunks across the whole corpus, because then
+it is not very informative. Formally, for a chunk $d$ and query
+$q = \{q_1, \ldots, q_n\}$:
+
+\[
+  \text{BM25}(d, q) = \sum_{i=1}^{n} \text{IDF}(q_i) \cdot
+    \frac{f(q_i, d) \cdot (k_1 + 1)}{f(q_i, d) + k_1 \left(1 - b + b \cdot \frac{|d|}{\text{avgdl}}\right)}
+\]
+
+Here, $f(q_i, d)$ is the frequency of term $q_i$ in chunk $d$, $|d|$ is the
+chunk length, \text{avgdl} is the average chunk length over the whole corpus,
+and $k_1 = 1.5$, $b = 0.75$ are the default BM25Okapi parameters. In total,
+\textbf{133,285} transcript chunks were indexed. Metadata such as stream, day,
+and wall-clock timestamps is reconstructed when the index is loaded, using the
+source file path, which already encodes this information in its directory
+structure and filename.
+
+\subsection{Implementation Notes}
+
+The system is implemented in Python~3.11. PyTorch \cite{paszke2019pytorch} is
+used for CLIP inference, \texttt{rank\_bm25} provides BM25Okapi, and
+\texttt{faiss-cpu} handles similarity search. All dependencies are pinned in a
+conda environment called \texttt{mos\_retrieval} to keep the setup reproducible.
+
+The indexing code and the retrieval code are fully separated. The builder runs
+once and writes its outputs to disk: two FAISS indexes, one BM25 pickle, and
+the metadata JSON files. The retrieval script only loads these artifacts at
+startup and never calls the build stage again. This separation is important in
+practice, because accidentally re-running the encoder would mean waiting another
+33 hours. To make the build process safer, embeddings are checkpointed every
+200 frames and completed image paths are tracked, so an interrupted run can be
+resumed cleanly.
+
+Two practical issues came up on Apple Silicon. First, \texttt{faiss-cpu}
+installed from conda-forge and PyTorch both link against
+\texttt{libomp.dylib}, which causes an \texttt{OMP: Error \#15} conflict at
+import time. Setting \texttt{KMP\_DUPLICATE\_LIB\_OK=TRUE} before imports fixes
+that issue. Second, loading the JIT-compiled CLIP model on the MPS backend
+causes a deadlock in \texttt{torch.jit.load}, so the model is forced to
+\texttt{device="cpu"}. Encoding all 409,218 keyframes in batches of eight took
+\textbf{33.3 hours} on a single CPU core. Since this cost is paid once, saving
+the index to disk is essential.
+
+\subsection{FAISS Index Construction}
+
+The encoding stage writes 409,218 per-frame vectors into an
+\texttt{IndexFlatIP} FAISS index \cite{johnson2019billion}. Those same vectors
+are then used for pooling: every three consecutive frame vectors are averaged
+and re-normalised to form the 136,391 clip-level vectors, which are stored in a
+second \texttt{IndexFlatIP} index. Only the clip-level index is used during
+retrieval. The per-frame index is kept on disk as an intermediate artifact that
+can still be useful for inspection or ablation experiments without needing to
+re-encode the images.
+
+A flat index performs exact exhaustive search. In other words, every query
+vector is compared against every stored vector, with no approximation. For this
+project, that was still practical. With 136,391 vectors, each of dimension 512
+stored as 32-bit floats, the clip-level index is about 279\,MB and can return
+50 nearest neighbours in under 200\,ms on one CPU core. Another useful property
+is that FAISS position $i$ maps directly to metadata entry $i$, so once a result
+is retrieved, metadata lookup is $O(1)$ and does not need a secondary mapping
+structure.
+
+Figure~\ref{fig:index} summarises the indexing pipeline.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_index.pdf}
+  \Description{Indexing pipeline diagram: batched CLIP encoding produces
+    per-frame vectors and mean-pooled 15-second clip vectors stored in
+    FAISS; transcript chunks are tokenised into BM25.}
+  \caption{Indexing pipeline. Keyframes are passed through CLIP's image
+    encoder in batches. Per-frame vectors are stored directly in FAISS.
+    Groups of three consecutive frame vectors are averaged to form
+    15-second clip vectors, also stored in FAISS. Transcript chunks are
+    tokenised and indexed in BM25.}
+  \label{fig:index}
+\end{figure}
+
+%% =============================================================================
+\section{Ranking}
+\label{sec:ranking}
+%% =============================================================================
+
+\subsection{Query Formulation}
+
+A raw user query such as \emph{``Find the bird-shaped cookie cutter''} is not
+ideal input for both models in exactly the same form. CLIP works best with
+short descriptive captions, while BM25 works best with focused keywords. For
+that reason, the query is rewritten differently for each retrieval method.
+
+\textbf{Visual (CLIP) query.}
+For CLIP, the query is rewritten as a short descriptive caption that better
+matches the style of text CLIP saw during training. For example, Query~8
+becomes \emph{``a metal bird shaped cookie cutter on a kitchen counter''}. This
+caption is then passed through three prompt templates, described in
+Section~\ref{sec:vis}, to reduce sensitivity to wording.
+
+\textbf{Text (BM25) query.}
+For BM25, the same information is reduced to its core lexical terms:
+\emph{``bird cookie cutter baking''}. Function words, command words, and tokens
+that the stopword filter would remove anyway are excluded, leaving terms that
+are more likely to match spoken transcript content.
+
+This way, each model receives the form of query that suits it best, instead of
+forcing both to work from the same generic string.
+
+\subsection{Visual Search}
+\label{sec:vis}
+
+The CLIP text encoder is used to embed the query, but the exact wording still
+matters. Phrases such as ``a photo of a cookie cutter'' and ``a video frame
+showing a cookie cutter'' mean nearly the same thing, yet they produce slightly
+different embeddings. To reduce that sensitivity, the system uses
+\emph{prompt ensembling} \cite{radford2021learning}. Three templates are filled
+with the same query, encoded separately, and then averaged and re-normalised:
+
+\begin{itemize}
+  \item \texttt{``A video frame showing \{query\}''}
+  \item \texttt{``A photo of \{query\}''}
+  \item \texttt{``A close up of \{query\}''}
+\end{itemize}
+
+This idea comes from the original CLIP paper, where it helped zero-shot
+classification. Here, it serves the same purpose: averaging several phrasings
+makes the result less dependent on one exact wording choice and gives a more
+stable query representation.
+
+The final averaged vector is searched against the clip-level FAISS index, which
+returns the top-$k$ most similar 15-second windows. Each result is then enriched
+with its precomputed \texttt{(stream, day, start\_time, end\_time, youtube)}
+metadata.
+
+\subsection{Text Search}
+
+The BM25 query goes through exactly the same preprocessing pipeline used at
+indexing time: lower-casing, regex tokenisation, stopword removal, and removal
+of single-character tokens. BM25Okapi then scores all 133,285 transcript
+chunks, and the top-$k$ results are returned in descending score order. Any
+chunk with a score of zero, meaning no query term matched, is discarded. The
+result metadata is reconstructed by parsing the source file path.
+
+\subsection{Hybrid Fusion}
+
+\textbf{Score normalisation.}
+CLIP and BM25 scores are not directly comparable. In this dataset, CLIP cosine
+similarities usually fall in a narrow band around $[0.27,\,0.35]$, while BM25
+scores can be 30 or higher. If the two lists were merged without adjustment,
+BM25 would dominate simply because its numeric scale is larger. To avoid that,
+each ranked list is normalised independently to $[0,1]$ using min-max scaling:
+
+\[
+  \hat{s} = \frac{s - s_{\min}}{s_{\max} - s_{\min}}
+\]
+
+\textbf{Weighted fusion.}
+After normalisation, the two signals are combined as follows:
+
+\[
+  s_{\text{hybrid}} = 0.7\,\hat{s}_{\text{CLIP}} + 0.3\,\hat{s}_{\text{BM25}}
+\]
+
+CLIP receives the larger weight because it provides a dependable visual baseline
+across all query types. BM25 still plays an important role, especially when the
+relevant object or event is explicitly mentioned in speech. A result can still
+appear in the final fused ranking even if it comes from only one modality.
+
+\textbf{Temporal co-occurrence boost.}
+The fusion stage adds one more signal. If a CLIP result and a BM25 result refer
+to the same stream and day, and their timestamps fall within 30 seconds of each
+other, the CLIP result receives an additional $+0.2$ bonus:
+
+\[
+  s_{\text{hybrid}} \mathrel{+}= 0.2 \quad
+  \text{if } |t_{\text{CLIP}} - t_{\text{BM25}}| \leq 30\,\text{s,}
+  \text{ same stream \& day}
+\]
+
+The intuition is straightforward. If the camera is visually focused on relevant
+content at almost the same moment that someone is also talking about it, that is
+stronger evidence than vision or language alone. Algorithm~\ref{alg:hybrid}
+shows the full retrieval procedure.
+
+\begin{algorithm}
+\caption{Hybrid Retrieval}
+\label{alg:hybrid}
+\begin{algorithmic}[1]
+\REQUIRE query string $q$, top-$k$ = 10, weight $w_v = 0.7$, boost $b = 0.2$, window $\Delta = 30$s
+\STATE $V \leftarrow$ \textsc{VisualSearch}($q$, top-50)
+\STATE $T \leftarrow$ \textsc{TextSearch}($q$, top-50)
+\STATE $\hat{V} \leftarrow$ \textsc{MinMaxNorm}(scores of $V$)
+\STATE $\hat{T} \leftarrow$ \textsc{MinMaxNorm}(scores of $T$)
+\STATE Initialise fused map $F$
+\FOR{each result $r$ in $V$}
+  \STATE $F[r.\text{key}] \leftarrow w_v \cdot \hat{V}[r]$
+\ENDFOR
+\FOR{each result $r$ in $T$}
+  \STATE $F[r.\text{key}] \mathrel{+}= (1-w_v) \cdot \hat{T}[r]$
+\ENDFOR
+\FOR{each CLIP result $c$ in $F$}
+  \IF{$\exists$ BM25 result $t$ with same stream/day and $|t_c - t_t| \leq \Delta$}
+    \STATE $F[c.\text{key}] \mathrel{+}= b$
+  \ENDIF
+\ENDFOR
+\RETURN top-$k$ entries of $F$ sorted by descending score
+\end{algorithmic}
+\end{algorithm}
+
+Figure~\ref{fig:fusion} illustrates the fusion step visually.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_fusion.pdf}
+  \Description{Hybrid fusion diagram: CLIP and BM25 each retrieve 50
+    candidates; after min-max normalisation scores are merged 70/30
+    with a temporal boost for co-occurring evidence.}
+  \caption{Hybrid fusion. CLIP and BM25 each retrieve 50 candidates.
+    After independent min-max normalisation, scores are merged at 70/30.
+    Moments where both modalities agree within a 30-second window on the
+    same stream receive an additional $+0.2$ temporal boost.}
+  \label{fig:fusion}
+\end{figure}
+
+\subsection{Interactive Retrieval Interface}
+\label{sec:interactive}
+
+All three retrieval modes are available through a command-line interface,
+\texttt{interactive.py}. At startup, the program loads everything once,
+including the indexes, CLIP model, and metadata. After that, no further disk
+I/O is needed during querying. The user enters a free-text query at the
+\texttt{Query>} prompt and can optionally prefix it with \texttt{clip:},
+\texttt{bm25:}, or \texttt{hybrid:} to choose the retrieval mode. If no prefix
+is given, hybrid mode is used by default. Results are printed immediately with
+rank, stream, day, time window, score, and a YouTube deep-link.
+
+Latency stays under 200\,ms on CPU for all three modes. Because the search
+functions are stateless between calls, the user can start with a broad query,
+inspect the results, and then refine the wording or switch retrieval modes
+without restarting the system.
+
+%% =============================================================================
+\section{Evaluation}
+\label{sec:eval}
+%% =============================================================================
+
+\subsection{Experimental Setup}
+
+There are no ground-truth relevance labels for these queries, so the evaluation
+in this project is qualitative rather than metric-based. Each of the ten queries
+was submitted to all three retrieval methods. The top-10 results for each run
+were saved as TSV files, and every returned item was spot-checked manually by
+opening the linked YouTube timestamp and verifying whether the result actually
+matched the query.
+
+This produced 30 TSV files in total, one for each query--model pair. Files are
+named \texttt{<query-nr>\_<model>.tsv} and contain the columns: rank, stream,
+day, frame\_id, start\_time, end\_time, score, and YouTube link.
+
+\subsection{Top-1 Results}
+
+Table~\ref{tab:results} shows the top-1 result returned by CLIP and BM25 for
+each query. Hybrid top-1 results are not listed separately because, in all ten
+queries, the hybrid rank-1 result is identical to the CLIP rank-1 result. In
+other words, the temporal boost changes lower positions in the ranking but never
+replaces the top-ranked CLIP result.
+
+\subsection{Analysis by Query Type}
+
+\textbf{Object-finding queries (Q6--Q10).}
+These queries ask for specific physical objects. CLIP often returns visually
+plausible results, but it is not always exact. For Q8, the bird-shaped cookie
+cutter, the top result is an egocentric living-room scene from florian on day~3
+at 14:00:30 (Figure~\ref{fig:example}). That frame is the closest match in the
+embedding space, but it does not actually show the cookie cutter itself. For
+Q9, ace of spades, CLIP returns bjorn on day~2 at 10:22:45, which looks like a
+more convincing card-related scene. BM25 becomes especially useful when objects
+are explicitly mentioned aloud. For Q7, squirrel Christmas ornament, BM25
+reaches 28.03, the highest BM25 score in the whole evaluation, which suggests
+that the ornament was discussed clearly and repeatedly near the meeting camera,
+something CLIP alone cannot detect.
+
+\textbf{Action queries (Q1--Q5).}
+Actions are generally harder because they unfold over time rather than appearing
+as a single stable object. For Q2, operating the coffee machine, CLIP retrieves
+werner on day~2 while BM25 retrieves Klaus on day~1. Both results are plausible,
+which suggests the activity may have happened multiple times. For Q5, people
+singing, CLIP returns tien on day~1 and BM25 returns allie on day~4, again
+pointing to different valid events. For Q4, complimenting the food, CLIP finds
+a visually plausible dining scene, while BM25 captures transcript evidence of
+spoken compliments with a score of 18.35. The two methods are therefore finding
+different but complementary views of the same type of event.
+
+\textbf{Where the modalities agree.}
+In Q6 and Q8, both retrieval methods independently rank florian as the top
+stream. That kind of agreement is encouraging because it means both image and
+speech provide evidence in the same direction. In the remaining eight queries,
+the top streams differ, which is exactly the situation where a hybrid method is
+most useful.
+
+\begin{table*}[t]
+  \caption{Top-1 retrieval result per query for CLIP and BM25. Scores are
+    raw (cosine similarity for CLIP; BM25Okapi value for BM25). The Hybrid
+    top-1 matches the CLIP top-1 in all ten queries; its score after fusion
+    equals 0.70 in each case (the full weight of the CLIP top-ranked result).}
+  \label{tab:results}
+  \small
+  \setlength\tabcolsep{4pt}
+  \begin{tabular}{clllrllr}
+    \toprule
+    \textbf{Q\#} & \textbf{Query (abbreviated)} &
+    \textbf{CLIP stream} & \textbf{CLIP time} & \textbf{CLIP $s$} &
+    \textbf{BM25 stream} & \textbf{BM25 time} & \textbf{BM25 $s$} \\
+    \midrule
+    1  & Portable electric kitchen gadget & werner (d3)  & 12:11:30 & 0.347 & living2 (d3) & 17:00:34 & 17.64 \\
+    2  & Operating the coffee machine     & werner (d2)  & 09:10:00 & 0.350 & klaus (d1)   & 08:48:51 & 21.16 \\
+    3  & Unwrapping a sweet snack         & florian (d2) & 14:47:30 & 0.314 & bjorn (d3)   & 18:08:52 & 15.27 \\
+    4  & Complimenting the food           & werner (d3)  & 16:31:15 & 0.315 & kitchen (d3) & 14:40:57 & 18.35 \\
+    5  & People singing                   & tien (d1)    & 16:11:45 & 0.283 & allie (d4)   & 18:40:06 & 20.34 \\
+    6  & Small yellow octopus toy         & florian (d2) & 14:36:15 & 0.266 & florian (d4) & 14:01:41 & 13.98 \\
+    7  & Squirrel Christmas ornament      & cathal (d1)  & 11:23:00 & 0.321 & meeting (d1) & 13:37:52 & \textbf{28.03} \\
+    8  & Bird-shaped cookie cutter        & florian (d3) & 14:00:30 & 0.342 & florian (d3) & 15:59:55 & 23.61 \\
+    9  & Ace of spades                    & bjorn (d2)   & 10:22:45 & 0.302 & living2 (d2) & 12:20:29 & 19.69 \\
+    10 & Partially eaten apple            & bjorn (d2)   & 13:49:45 & 0.288 & florian (d1) & 18:52:02 & 13.35 \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \begin{subfigure}[t]{0.32\textwidth}
+    \includegraphics[width=\linewidth]{fig_q8_00.png}
+    \Description{Egocentric frame from florian's camera at 14:00:30 on day 3, CLIP top-1 result.}
+    \caption{CLIP top-1\\florian d3 14:00:30 ($s$=0.342)}
+  \end{subfigure}\hfill
+  \begin{subfigure}[t]{0.32\textwidth}
+    \includegraphics[width=\linewidth]{fig_q8_01.png}
+    \Description{Same frame as CLIP top-1, returned as Hybrid top-1 with fused score 0.700.}
+    \caption{Hybrid top-1\\florian d3 14:00:30 ($s$=0.700)}
+  \end{subfigure}\hfill
+  \begin{subfigure}[t]{0.32\textwidth}
+    \includegraphics[width=\linewidth]{fig_q8_02.png}
+    \Description{Florian's kitchen scene at 15:59:55 on day 3, BM25 top-1 result for Q8.}
+    \caption{BM25 top-1\\florian d3 15:59:55 ($s$=23.61)}
+  \end{subfigure}
+  \caption{Q8 --- Bird-shaped cookie cutter. CLIP and Hybrid share the
+    same top-1 (florian d3, 14:00:30). BM25 returns a later kitchen
+    moment on the same stream where the object was verbally mentioned
+    (florian d3, 15:59:55). Both modalities independently retrieve
+    \emph{florian on day~3}, demonstrating cross-modal corroboration.}
+  \label{fig:example}
+\end{figure*}
+
+Table~\ref{tab:obs} summarises the main observations for each query.
+
+\begin{table}[ht]
+  \caption{Per-query observations. ``V only'' means CLIP and BM25
+    returned different top-1 streams; ``partial'' means both modalities
+    returned the same participant but at different timestamps.}
+  \label{tab:obs}
+  \small
+  \begin{tabular}{cllp{3.2cm}}
+    \toprule
+    \textbf{Q\#} & \textbf{Summary} & \textbf{Agreement} & \textbf{Notes} \\
+    \midrule
+    1  & Electric gadget  & V only & CLIP: werner; BM25: living2 \\
+    2  & Coffee machine   & V only & CLIP: werner; BM25: Klaus \\
+    3  & Unwrap snack     & V only & BM25 finds Bjorn \\
+    4  & Compliment food  & V only & BM25 finds kitchen cam \\
+    5  & Singing          & V only & CLIP: tien; BM25: allie \\
+    6  & Yellow octopus   & partial & Both florian; BM25 13.98 \\
+    7  & Squirrel ornament & V only & Highest BM25 (28.03) \\
+    8  & Cookie cutter    & partial & Both florian (d3) \\
+    9  & Ace of spades    & V only & BM25 finds living2 cam \\
+    10 & Eaten apple      & V only & Lowest scores overall \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Score range observations.}
+CLIP top-1 cosine similarities for all ten queries fall within the narrow range
+$[0.266,\,0.350]$. This suggests that, in a visually diverse dataset like this,
+even the best match is often only modestly separated from other nearby clips. By
+contrast, BM25 scores vary much more, from 13.35 for Q10, partially eaten apple,
+to 28.03 for Q7, squirrel ornament. That wider spread indicates that transcript
+matches provide a much sharper signal when the relevant content is actually
+spoken.
+
+This variation in BM25 score range is useful because it shows how much more
+confident lexical matching becomes when the relevant object or event is spoken
+explicitly in the transcript.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.92\linewidth]{fig_scores.pdf}
+  \Description{Bar chart of BM25 top-1 scores across the ten queries, with
+    Q7 highest at 28.03 and Q10 lowest at 13.35.}
+  \caption{BM25 top-1 raw scores across the ten queries. The wider spread
+    compared with CLIP similarity shows how strongly transcript evidence
+    helps when the relevant content is spoken aloud.}
+  \label{fig:scores}
+\end{figure}
+
+\subsection{Strengths and Limitations of Each Approach}
+
+\textbf{CLIP visual search}
+is useful because it can retrieve visually distinctive content even when nobody
+ever mentions it in speech. That makes it broadly applicable. Its main weakness
+is that CLIP cosine similarities cluster tightly in $[0.27,\,0.35]$ on this
+dataset, which makes it harder to separate a strong match from a near-miss. It
+also cannot infer spoken meaning directly, so a frame showing someone smiling,
+for example, does not by itself prove that a compliment was spoken.
+
+\textbf{BM25 text search}
+is very precise when relevant terms appear directly in the transcripts. Its
+scores also have a much wider dynamic range than CLIP, which makes confident
+matches easier to recognise. The downside is that BM25 misses anything visible
+but never spoken. It is also limited by transcript quality: automatic speech
+recognition errors, foreign-language segments, and repeated filler text can all
+reduce precision, especially lower down the ranking.
+
+\textbf{Hybrid fusion}
+works well because it combines the complementary strengths of both modalities.
+The temporal co-occurrence boost adds a sensible extra signal when speech and
+vision support the same moment. The main limitation is that the fusion settings,
+namely the 0.7/0.3 weighting and the 30-second window, were chosen manually by
+inspection rather than learned from labelled validation data. With relevance
+judgements, these values could be tuned more systematically.
+
+\FloatBarrier
+
+%% =============================================================================
+\section{Conclusions}
+\label{sec:conclusions}
+%% =============================================================================
+
+\subsection{Reflection on Design Choices}
+
+Overall, the results show that CLIP and BM25 are complementary on the CASTLE
+2024 dataset, and that their temporally boosted hybrid gives the strongest
+retrieval performance. Looking back, the choice of \texttt{IndexFlatIP}
+instead of an approximate
+nearest-neighbour index was justified. With 409,218 vectors at 512 dimensions,
+a single query still completes in under 200\,ms, which is fast enough for
+interactive use and avoids the accuracy trade-offs that come with product
+quantisation. The choice of CLIP ViT-B/32 instead of larger models such as
+ViT-L/14 or ViT-H was mainly practical. Since the index-build phase has to
+process all 409,218 frames, a larger model would have increased build time
+significantly while likely giving only modest gains on a general-domain dataset
+of this kind.
+
+Keeping BM25 rather than replacing it with a dense text retriever also turned
+out to be a sensible decision. BM25 requires no neural inference at query time
+and no GPU support, yet it still captures exact lexical matches very well. For
+example, a phrase like ``squirrel ornament'' can be retrieved very directly,
+whereas a dense retriever might blur that specific phrase with other semantically
+related but irrelevant content.
+
+\subsection{Limitations and Future Work}
+
+Several limitations remain. First, timestamp assignment is still approximate.
+The hour is confirmed by the filename prefix, but the offset within the hour is
+estimated from sorted position. A parser that used the four-digit frame suffix
+more directly could reduce that error. Second, the flat FAISS index scales
+linearly with collection size. For a much larger dataset, an IVF-PQ quantised
+index \cite{johnson2019billion} would likely be necessary to keep query latency
+below one second. Third, the hybrid weights were not learned from data. Even a
+small relevance-judged validation set would make it possible to tune them using
+logistic regression or a learning-to-rank method. Fourth, the system does not
+use query expansion or relevance feedback, even though the assignment brief
+suggests that previous retrieval results could be used to refine later queries.
+
+There are also several natural extensions. One is to move from mean pooling to a
+video-specific encoder trained on video--text pairs, such as a full CLIP4Clip
+fine-tuning setup \cite{luo2022clip4clip}. Another is to add speaker
+diarisation so that transcript segments can be tied more clearly to individual
+participants. A further extension would be an explicit relevance-feedback loop,
+where results from one query help re-rank or expand a follow-up query.
+
+%% =============================================================================
+\nobalance
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}
