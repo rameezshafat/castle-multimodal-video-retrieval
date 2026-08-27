@@ -49,6 +49,4 @@ Typical workflow:
 3. Use `interactive.py` for interactive retrieval
 4. Inspect outputs in `results/`
 
-## Notes for GitHub upload
 
-Before uploading, it is a good idea to keep only the source files, notebooks, report source, figures, and final results. Generated indexes and intermediate outputs can be recreated locally and are usually too large or noisy for a clean repository.
